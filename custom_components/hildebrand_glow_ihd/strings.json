@@ -163,6 +163,17 @@
       "electricity_unit_rate": {
         "name": "Electricity: Import Unit Rate"
       },
+      "electricity_unit_rate_in_use": {
+        "name": "Electricity: Unit Rate In Use",
+        "state_attributes": {
+          "source": {
+            "name": "Source",
+            "state": {
+              "ihd": "IHD"
+            }
+          }
+        }
+      },
       "electricity_standing_charge": {
         "name": "Electricity: Import Standing Charge"
       },

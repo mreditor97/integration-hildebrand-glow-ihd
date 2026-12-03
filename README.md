@@ -18,6 +18,7 @@ The device publishes the readings from your SMETS1/SMETS2 smart meter to your MQ
 - [How the data updates](#how-the-data-updates)
 - [Troubleshooting](#troubleshooting)
 - [Known limitations](#known-limitations)
+- [Deprecations](#deprecations)
 - [Removing the integration](#removing-the-integration)
 - [Development](#development)
 - [Credits](#credits)
@@ -84,6 +85,7 @@ Home Assistant shows each sensor after its device's name, e.g. **Home Electricit
 | Electricity: Export                                  | kWh     | Lifetime export reading                                                                                        |
 | Electricity: Power                                   | W       | Current demand                                                                                                 |
 | Electricity: Import Unit Rate                        | GBP/kWh | Current unit rate, no long-term statistics                                                                     |
+| Electricity: Unit Rate In Use                        | GBP/kWh | Variable tariff only: the rate the costs use, see [Costs on a variable tariff](#costs-on-a-variable-tariff)    |
 | Electricity: Import Standing Charge                  | GBP     | Daily standing charge, no long-term stats                                                                      |
 | Electricity: Cost (Today / This week / This month)   | GBP     | Fixed tariff: standing charges + usage × current rate. Variable tariff: usage is added up across rate changes. |
 
@@ -121,6 +123,8 @@ Use the cost sensors instead of a Utility Meter helper on **Cost (Today)**: at m
 In **Variable** tariff mode, the electricity cost sensors price each increase in the meter's kWh at the rate from the reading before it, as that rate applied while the energy was used. Each day adds that day's standing charge. The running costs are kept across Home Assistant restarts. When a day, week or month is first seen, after setup or a restart across its start, its usage so far is priced at the current rate, and its earlier days at the current standing charge.
 
 The IHD may not report every change in the unit rate, for example on tariffs whose prices change every half hour. If you have a sensor with your current unit rate, such as one from your supplier's integration, select it as **Electricity unit rate sensor** under **Configure**. Its unit must be GBP/kWh, £/kWh, p/kWh or pence/kWh. The costs then use its rate, and fall back to the IHD's rate while it is unavailable. When its rate changes between two readings, the usage between them is shared between the rates by time, as if the energy was used steadily. A 0 from the sensor is used straight away.
+
+**Electricity: Unit Rate In Use** shows the rate the costs are using: the unit rate sensor's when it can be read, and the IHD's otherwise. Its **Source** attribute is the unit rate sensor's entity ID, or `ihd`.
 
 ### Diagnostics
 
@@ -209,7 +213,7 @@ The Glow device pushes its readings to your MQTT broker, and the sensors update 
 
 After a restart or reload, each sensor is unavailable until its first reading arrives, rather than unknown, so helpers such as Utility Meter don't log warnings while they wait. Gas sensors can take longest.
 
-If a device publishes nothing at all for about 15 minutes, its sensors become unavailable until its next message, and a line is logged at info level each way.
+If a device publishes nothing at all for about 15 minutes, its sensors become unavailable until its next message, and a line is logged at info level each way. If it is still silent after 6 hours, a repair issue appears under **Settings → Repairs**. It goes away when the device publishes again, or when you delete the device. A device that went silent before a restart or reload isn't known until it publishes again, so it doesn't get the issue again. An entry for one device gets the 15 minute "no messages" issue instead.
 
 Bad data is logged without filling the log. A message whose payload isn't JSON is logged once as a warning per topic, then at debug level until a readable message arrives on that topic. A sensor that receives a value it can't use, such as text where a number is expected, shows unknown, and the value is logged once as a warning, then at debug level until a usable value arrives. Missing fields, such as prices before your supplier sends them, are logged at debug level only.
 
@@ -229,7 +233,7 @@ You should see `glow/<device id>/STATE`, `glow/<device id>/SENSOR/electricitymet
 
 **Daily values reset at 01:00 instead of midnight.** The meter resets its daily totals at midnight UTC, which is 01:00 during British Summer Time. The meter's own **Today** values keep resetting then. Open the integration, select **Configure** and set that meter's time zone to `UTC` (see [Configuration](#configuration)), so the integration's costs and statistics reset with the meter.
 
-**Sensors are unavailable.** The device hasn't published for about 15 minutes. Check that it is powered, on your network and connected to the broker.
+**Sensors are unavailable.** The device hasn't published for about 15 minutes. Check that it is powered, on your network and connected to the broker. After 6 hours a repair issue says so too.
 
 **Reporting a problem.** Open the integration's menu and select **Download diagnostics**, then attach the file to an [issue](https://github.com/mreditor97/integration-hildebrand-glow-ihd/issues). It has the entry's settings and the latest message of each kind from each device, with device IDs, MAC addresses, the EUI and MPAN/MPRN numbers removed.
 
@@ -251,6 +255,10 @@ logger:
 - Discovery only finds devices using the default `glow` topic prefix. Add other prefixes by hand.
 - A device's sensors appear only after its first message following a restart or reload.
 - The integration trusts every message under the topic prefix, so anyone who can publish there can add devices or change readings. Only Glow topics with a 12 character device ID are read, but limit who can publish to `glow/#` with your broker's access control.
+
+## Deprecations
+
+- The `device_id` attribute on every sensor is deprecated and will be removed in a future major version. It holds the Glow device's MAC address, not the Home Assistant device ID that automations use as `device_id`. If a template reads it for the MAC address, read the device's connections instead, for example `device_attr(device_id('sensor.home_electricity_import'), 'connections')`.
 
 ## Removing the integration
 
@@ -277,6 +285,12 @@ uv run pytest
 uv run mypy
 uv run pre-commit run --all-files
 ```
+
+A test fails if it leaves one of the integration's timers running after Home Assistant stops.
+
+### Releasing
+
+Release Drafter keeps a draft release up to date as pull requests are merged. Publishing it starts the Release workflow, which sets `version` in `manifest.json` to the release's tag, moves the tag to a commit with that version, and for a full release also commits the version to `master`. You don't need to change the version by hand. The workflow pushes with the repository's `GITHUB_TOKEN`, so branch protection or tag rules that block it would make it fail.
 
 ## Credits
 

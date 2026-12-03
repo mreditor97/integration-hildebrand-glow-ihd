@@ -60,6 +60,9 @@ class GlowEntity(Entity):
             sw_version=software_version,
             hw_version=hardware_version,
         )
+        # Deprecated, to be removed in the next major version: it is the MAC
+        # address, not the Home Assistant device ID the name suggests. See
+        # Deprecations in the README.
         self._attr_extra_state_attributes = {ATTR_DEVICE_ID: device_id}
 
     @property

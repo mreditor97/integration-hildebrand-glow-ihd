@@ -34,6 +34,7 @@ from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    ATTR_RATE_SOURCE,
     AVAILABILITY_CHECK_INTERVAL,
     AVAILABILITY_TIMEOUT,
     DEFAULT_DEVICE_ID,
@@ -42,6 +43,7 @@ from .const import (
     DOMAIN,
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
     POWER_ERROR_VALUE,
+    RATE_SOURCE_IHD,
     MeterInterval,
     TopicKind,
 )
@@ -124,6 +126,8 @@ class GlowSensorEntityDescription(SensorEntityDescription):
     # previous period, and a drop to 0 within a period is skipped.
     period_interval: MeterInterval | None = None
     period_kwh_fn: Callable[[dict[str, Any]], Any] | None = None
+    # Only made for an entry on a variable tariff
+    variable_tariff_only: bool = False
 
 
 STATE_SENSORS: tuple[GlowSensorEntityDescription, ...] = (
@@ -246,6 +250,19 @@ ELECTRICITY_SENSORS: tuple[GlowSensorEntityDescription, ...] = (
             "unitrate"
         ],
         confirm_zero_values=True,
+    ),
+    # The rate the variable tariff's cost sensors price the kWh at, from the
+    # unit rate sensor if one is set and the IHD otherwise
+    GlowSensorEntityDescription(
+        key="electricity_unit_rate_in_use",
+        translation_key="electricity_unit_rate_in_use",
+        unique_id_name="Electricity: Unit Rate In Use",
+        native_unit_of_measurement="GBP/kWh",
+        value_fn=lambda js: js["electricitymeter"]["energy"]["import"]["price"][
+            "unitrate"
+        ],
+        confirm_zero_values=True,
+        variable_tariff_only=True,
     ),
     GlowSensorEntityDescription(
         key="electricity_standing_charge",
@@ -640,9 +657,13 @@ class GlowMessageHandler:
         device_state: GlowDeviceState,
     ) -> list[GlowSensor]:
         """Add the sensors a kind of message updates, on its first message."""
+        variable = (
+            self._settings.electricity_tariff_type == ELECTRICITY_TARIFF_TYPE_VARIABLE
+        )
         sensors = [
             self._create_sensor(device_id, description, kind, device_state)
             for description in DESCRIPTIONS_BY_KIND[kind]
+            if variable or not description.variable_tariff_only
         ]
         self._async_add_entities(sensors)
         self._sensors[device_id][kind] = sensors
@@ -663,6 +684,14 @@ class GlowMessageHandler:
                 description,
                 time_zone,
                 device_state,
+            )
+        if description.variable_tariff_only:
+            return GlowUnitRateInUseSensor(
+                device_id,
+                description,
+                time_zone,
+                device_state,
+                unit_rate_reader=self._unit_rate_reader,
             )
         if (field := ELECTRICITY_COST_FIELDS.get(description.key)) is not None:
             if (
@@ -1268,6 +1297,81 @@ class UnitRateReader:
             self._bad_rate_entity_logged = False
             _LOGGER.info("Reading the unit rate from %s again", self.entity_id)
         return rate
+
+
+class GlowUnitRateInUseSensor(GlowSensor):
+    """The unit rate the electricity cost sensors use on a variable tariff.
+
+    That is the unit rate sensor's rate when one is set and can be read, and
+    the IHD's otherwise. The source attribute says which.
+    """
+
+    def __init__(
+        self,
+        device_id: str,
+        description: GlowSensorEntityDescription,
+        time_zone: tzinfo | None,
+        device_state: GlowDeviceState,
+        *,
+        unit_rate_reader: UnitRateReader | None = None,
+    ) -> None:
+        """Initialise the sensor."""
+        super().__init__(device_id, description, time_zone, device_state)
+        self._unit_rate_reader = unit_rate_reader
+        # The IHD's latest unit rate, used while the sensor's can't be
+        self._ihd_rate: Any = None
+        self._base_attributes = dict(self._attr_extra_state_attributes or {})
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the unit rate sensor's changes."""
+        await super().async_added_to_hass()
+        if self._unit_rate_reader is not None:
+            self.async_on_remove(
+                async_track_state_change_event(
+                    self.hass,
+                    self._unit_rate_reader.entity_id,
+                    self._async_unit_rate_changed,
+                ),
+            )
+
+    @callback
+    def _async_unit_rate_changed(
+        self,
+        _event: Event[EventStateChangedData],
+    ) -> None:
+        """Update the rate when the unit rate sensor changes."""
+        if self._has_reading:
+            self._async_update_rate()
+
+    @callback
+    def async_process_message(self, message: GlowMessage) -> None:
+        """Note the IHD's unit rate, then update the rate in use."""
+        value = self._read_value(message)
+        if self._zero_filter.accept(value):
+            self._ihd_rate = value
+        else:
+            _LOGGER.debug(
+                "Ignored value of 0 for %s until the next reading confirms it",
+                self.unique_id,
+            )
+        self._async_update_rate()
+
+    @callback
+    def _async_update_rate(self) -> None:
+        """Set the state to the unit rate sensor's rate, or else the IHD's."""
+        rate: Any = None
+        source = RATE_SOURCE_IHD
+        if self._unit_rate_reader is not None:
+            rate = self._unit_rate_reader.current_rate()
+            if rate is not None:
+                source = self._unit_rate_reader.entity_id
+        if rate is None:
+            rate = self._ihd_rate
+        self._attr_extra_state_attributes = {
+            **self._base_attributes,
+            ATTR_RATE_SOURCE: source,
+        }
+        self._async_set_value(rate)
 
 
 class GlowVariableElectricityCostSensor(GlowRestoringSensor):

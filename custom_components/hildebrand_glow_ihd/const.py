@@ -28,6 +28,10 @@ ELECTRICITY_TARIFF_TYPES: Final = (
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
 )
 DEFAULT_ELECTRICITY_TARIFF_TYPE: Final = ELECTRICITY_TARIFF_TYPE_FIXED
+# Where the unit rate in use comes from: the unit rate sensor's entity ID,
+# or RATE_SOURCE_IHD
+ATTR_RATE_SOURCE: Final = "source"
+RATE_SOURCE_IHD: Final = "ihd"
 
 DEFAULT_TITLE: Final = "Hildebrand Glow IHD"
 # The name devices get by default. New entity IDs start with it.

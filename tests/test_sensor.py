@@ -1726,3 +1726,82 @@ async def test_gas_period_volumes_restored(
         "last_volume": 1502.6,
         "last_time": "2022-06-12T20:00:00+00:00",
     }
+
+
+async def test_unit_rate_in_use_only_on_variable_tariff(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """A fixed tariff has no unit rate in use sensor."""
+    await _setup(hass, config_entry)
+    await _publish_all(hass)
+    assert not er.async_get(hass).async_get_entity_id(
+        "sensor",
+        DOMAIN,
+        f"{DEVICE_ID.lower()}_electricity_unit_rate_in_use",
+    )
+
+
+async def test_unit_rate_in_use_from_ihd(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """Without a unit rate sensor the IHD's rate is in use."""
+    await _setup(hass, _variable_entry(config_entry))
+    await _publish_all(hass)
+    state = _state(hass, _entity_id(hass, "electricity_unit_rate_in_use"))
+    assert state.state == "0.04998"
+    assert state.attributes["source"] == "ihd"
+    assert state.attributes["unit_of_measurement"] == "GBP/kWh"
+
+    # A 0 is only taken once the next reading confirms it
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    payload["electricitymeter"]["energy"]["import"]["price"]["unitrate"] = 0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, state.entity_id).state == "0.04998"
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, state.entity_id).state == "0"
+
+
+async def test_unit_rate_in_use_from_sensor(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """The unit rate sensor's rate is in use while it can be read."""
+    variable_entry = _variable_entry(config_entry)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=variable_entry.title,
+        unique_id=variable_entry.unique_id,
+        data=variable_entry.data,
+        options={CONF_ELECTRICITY_UNIT_RATE_ENTITY: "sensor.current_rate"},
+        minor_version=variable_entry.minor_version,
+    )
+    hass.states.async_set(
+        "sensor.current_rate",
+        "0.25",
+        {"unit_of_measurement": "GBP/kWh"},
+    )
+    await _setup(hass, entry)
+    await _publish_all(hass)
+    entity_id = _entity_id(hass, "electricity_unit_rate_in_use")
+    state = _state(hass, entity_id)
+    assert state.state == "0.25"
+    assert state.attributes["source"] == "sensor.current_rate"
+
+    # It follows the sensor's changes straight away
+    hass.states.async_set("sensor.current_rate", "30", {"unit_of_measurement": "p/kWh"})
+    await hass.async_block_till_done()
+    assert _state(hass, entity_id).state == "0.3"
+
+    # The IHD's rate is in use while the sensor can't be read
+    hass.states.async_set("sensor.current_rate", "unavailable")
+    await hass.async_block_till_done()
+    state = _state(hass, entity_id)
+    assert state.state == "0.04998"
+    assert state.attributes["source"] == "ihd"
