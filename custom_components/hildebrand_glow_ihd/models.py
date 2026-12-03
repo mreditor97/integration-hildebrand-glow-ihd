@@ -39,6 +39,8 @@ class GlowDeviceState:
     # Whether the name was given at setup, rather than made from the ID
     named: bool = False
     available: bool = True
+    # Whether a repair issue has been raised as it stopped publishing
+    silent_issue_raised: bool = False
     # The latest payload of each kind of message, for diagnostics
     payloads: dict[TopicKind, dict[str, Any]] = field(default_factory=dict)
 

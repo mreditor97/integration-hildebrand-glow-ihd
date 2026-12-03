@@ -17,8 +17,9 @@ async def async_create_fix_flow(
 ) -> RepairsFlow:
     """Return the flow that dismisses an issue once it has been read.
 
-    The only fixable issue lists the electricity cost sensors removed when
-    the tariff was changed to variable, so there is nothing to do but
-    confirm it has been read.
+    The only fixable issue lists the electricity cost sensors earlier versions
+    removed when the tariff was changed to variable, so there is nothing to
+    do but confirm it has been read. Setting the entry up removes it, as the
+    sensors are made again.
     """
     return ConfirmRepairFlow()

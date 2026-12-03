@@ -28,6 +28,10 @@ ELECTRICITY_TARIFF_TYPES: Final = (
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
 )
 DEFAULT_ELECTRICITY_TARIFF_TYPE: Final = ELECTRICITY_TARIFF_TYPE_FIXED
+# Where the unit rate in use comes from: the unit rate sensor's entity ID,
+# or RATE_SOURCE_IHD
+ATTR_RATE_SOURCE: Final = "source"
+RATE_SOURCE_IHD: Final = "ihd"
 
 DEFAULT_TITLE: Final = "Hildebrand Glow IHD"
 # The name devices get by default. New entity IDs start with it.
@@ -46,6 +50,9 @@ DEFAULT_TOPIC_PREFIX: Final = "glow"
 AVAILABILITY_TIMEOUT: Final = timedelta(minutes=15)
 # How often to check whether devices have stopped publishing
 AVAILABILITY_CHECK_INTERVAL: Final = timedelta(minutes=1)
+# A repair issue is raised for a device that hasn't published for this long,
+# as it has most likely lost power or its connection to the broker
+DEVICE_SILENT_ISSUE_AFTER: Final = timedelta(hours=6)
 
 # The IHD reports this power value when it can't read the meter
 POWER_ERROR_VALUE: Final = -8388.608

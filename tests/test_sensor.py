@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -21,14 +22,17 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.hildebrand_glow_ihd.const import (
+    AVAILABILITY_CHECK_INTERVAL,
     AVAILABILITY_TIMEOUT,
     CONF_ELECTRICITY_TARIFF_TYPE,
     CONF_ELECTRICITY_UNIT_RATE_ENTITY,
+    DEVICE_SILENT_ISSUE_AFTER,
     DOMAIN,
     ELECTRICITY_TARIFF_TYPE_FIXED,
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
 )
 
+from .common import find_device
 from .const import (
     DEVICE_ID,
     ELECTRICITY_PAYLOAD,
@@ -109,10 +113,12 @@ EXPECTED_SENSORS: list[tuple[str, str, str]] = [
         "gas_import_standing_charge",
         "0.1785",
     ),
-    ("gas_cost_today", "gas_cost_today", "0.18"),
+    # The test payload has no gas unit rate, and a standing charge alone
+    # would leave out the usage
+    ("gas_cost_today", "gas_cost_today", "unknown"),
     # Saturday 11 June in UTC: 6 standing charges this week, 11 this month
-    ("gas_cost_this_week", "gas_cost_this_week", "1.07"),
-    ("gas_cost_this_month", "gas_cost_this_month", "1.96"),
+    ("gas_cost_this_week", "gas_cost_this_week", "unknown"),
+    ("gas_cost_this_month", "gas_cost_this_month", "unknown"),
 ]
 
 
@@ -194,10 +200,7 @@ async def test_sensors(
         assert state.state == expected_state, entity_id
         assert state.attributes["device_id"] == DEVICE_ID
 
-    device = dr.async_get(hass).async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    device = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert device is not None
     assert device.name == "Home"
     assert device.manufacturer == "Hildebrand Technology Limited"
@@ -259,6 +262,102 @@ async def test_zero_and_error_values(
     power = hass.states.get(_entity_id(hass, "electricity_power"))
     assert power is not None
     assert power.state == STATE_UNKNOWN
+
+
+async def test_price_zero_used_when_confirmed(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """A 0 price is shown once a second reading in a row has it."""
+    await _setup(hass, config_entry)
+    await _publish_all(hass)
+    rate_id = _entity_id(hass, "electricity_import_unit_rate")
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    payload["electricitymeter"]["energy"]["import"]["price"]["unitrate"] = 0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, rate_id).state == "0.04998"
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, rate_id).state == "0"
+
+
+async def test_period_kwh_zero_skipped(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """A drop to 0 within the day doesn't reset the day's sensors.
+
+    The IHD sends 0 when it can't read the meter.
+    """
+    await _setup(hass, config_entry)
+    await _publish_all(hass)
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    meter = payload["electricitymeter"]
+    meter["timestamp"] = "2022-06-12T10:00:00Z"
+    meter["energy"]["import"]["day"] = 0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    today = _state(hass, _entity_id(hass, "electricity_import_today"))
+    assert today.state == "13.252"
+    assert _state(hass, _entity_id(hass, "electricity_cost_today")).state == "0.9"
+    # A real reset at the start of a new day is used
+    meter["timestamp"] = "2022-06-12T23:10:00Z"
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    today = _state(hass, _entity_id(hass, "electricity_import_today"))
+    assert today.state == "0"
+
+
+async def test_fixed_cost_waits_for_meter_reset(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """Just after midnight, a cost with yesterday's kWh stays in yesterday."""
+    await _setup(hass, config_entry)
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    meter = payload["electricitymeter"]
+    energy_import = meter["energy"]["import"]
+    energy_import["price"] = {"unitrate": 0.1, "standingcharge": 0.5}
+
+    async def _reading(timestamp: str, day_kwh: float) -> State:
+        meter["timestamp"] = timestamp
+        energy_import["day"] = day_kwh
+        _publish(hass, ELECTRICITY_TOPIC, payload)
+        await hass.async_block_till_done()
+        return _state(hass, _entity_id(hass, "electricity_cost_today"))
+
+    # 23:50 GMT on Saturday 14 November 2026
+    cost = await _reading("2026-11-14T23:50:00Z", 10.0)
+    assert cost.state == "1.5"
+    assert cost.attributes["last_reset"] == "2026-11-14T00:00:00+00:00"
+    # Midnight has passed but the meter still has Saturday's kWh
+    cost = await _reading("2026-11-15T00:05:00Z", 10.1)
+    assert cost.state == "1.51"
+    assert cost.attributes["last_reset"] == "2026-11-14T00:00:00+00:00"
+    # The meter resets
+    cost = await _reading("2026-11-15T00:10:00Z", 0.1)
+    assert cost.state == "0.51"
+    assert cost.attributes["last_reset"] == "2026-11-15T00:00:00+00:00"
+
+
+async def test_device_id_not_a_mac_ignored(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Topics whose device ID isn't a MAC address aren't a Glow device's."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.hildebrand_glow_ihd")
+    await _setup(hass, config_entry)
+    _publish(hass, "glow/not-a-mac/STATE", STATE_PAYLOAD)
+    await hass.async_block_till_done()
+    assert not hass.states.async_all("sensor")
+    assert "Ignored message on glow/not-a-mac/STATE" in caplog.text
+    assert "WARNING" not in caplog.text
 
 
 async def test_missing_fields(
@@ -348,7 +447,7 @@ async def test_existing_entity_id_kept(
     )
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    assert entry.minor_version == 3
+    assert entry.minor_version == 4
     assert (
         entity_registry.async_get_entity_id(
             "sensor",
@@ -364,6 +463,7 @@ async def test_existing_entity_id_kept(
     assert state is not None
     assert state.state == "6613.405"
     # The migrated entity is updated, not duplicated
+    await _publish_all(hass)
     assert len(
         er.async_entries_for_config_entry(entity_registry, entry.entry_id),
     ) == len(
@@ -545,30 +645,20 @@ async def test_device_versions(
     # The first message isn't the state, so the versions aren't known yet
     _publish(hass, ELECTRICITY_TOPIC, ELECTRICITY_PAYLOAD)
     await hass.async_block_till_done()
-    device_registry = dr.async_get(hass)
-    device = device_registry.async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    device = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert device is not None
     assert device.sw_version is None
 
     _publish(hass, STATE_TOPIC, STATE_PAYLOAD)
     await hass.async_block_till_done()
-    updated = device_registry.async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    updated = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert updated is not None
     assert updated.sw_version == "v1.8.12"
     assert updated.hw_version == "GLOW-IHD-01-1v4-SMETS2"
 
     _publish(hass, STATE_TOPIC, {**STATE_PAYLOAD, "software": "v1.9.0"})
     await hass.async_block_till_done()
-    updated = device_registry.async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    updated = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert updated is not None
     assert updated.sw_version == "v1.9.0"
 
@@ -582,10 +672,7 @@ async def test_device_versions_from_first_message(
     await _setup(hass, config_entry)
     _publish(hass, STATE_TOPIC, STATE_PAYLOAD)
     await hass.async_block_till_done()
-    device = dr.async_get(hass).async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    device = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert device is not None
     assert device.sw_version == "v1.8.12"
 
@@ -633,6 +720,52 @@ async def test_no_repair_issue_when_heard(
         DOMAIN,
         f"no_messages_{config_entry.entry_id}",
     )
+
+
+async def test_repair_issue_when_device_silent(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A repair issue is raised for a device silent for hours, until it publishes."""
+    await _setup(hass, config_entry)
+    await _publish_all(hass)
+    issue_id = f"device_silent_{config_entry.entry_id}_{DEVICE_ID}"
+    issue_registry = ir.async_get(hass)
+
+    freezer.tick(DEVICE_SILENT_ISSUE_AFTER - AVAILABILITY_CHECK_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+    freezer.tick(AVAILABILITY_CHECK_INTERVAL * 2)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    issue = issue_registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == "device_silent"
+    assert issue.translation_placeholders == {
+        "name": "Home",
+        "device_id": DEVICE_ID,
+        "title": "Hildebrand Glow IHD",
+        "hours": "6",
+    }
+
+    _publish(hass, STATE_TOPIC, STATE_PAYLOAD)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+    # It is raised again if the device goes silent again
+    freezer.tick(DEVICE_SILENT_ISSUE_AFTER + AVAILABILITY_CHECK_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is not None
+
+    # Unloading the entry removes it
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_disabled_sensors(
@@ -773,10 +906,7 @@ async def test_existing_device_renamed(
     await hass.async_block_till_done()
     await _publish_all(hass)
 
-    device = device_registry.async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        config_entry.entry_id,
-    )
+    device = find_device(hass, config_entry.entry_id, DEVICE_ID)
     assert device is not None
     assert device.name == "Home"
     assert device.model == "Glow IHD"
@@ -796,10 +926,7 @@ async def test_entry_without_name_keeps_old_device_name(
     )
     await _setup(hass, entry)
     await _publish_all(hass)
-    device = dr.async_get(hass).async_get_device_by_connection(
-        (dr.CONNECTION_NETWORK_MAC, DEVICE_ID),
-        entry.entry_id,
-    )
+    device = find_device(hass, entry.entry_id, DEVICE_ID)
     assert device is not None
     assert device.name == f"Glow {DEVICE_ID}"
     assert (
@@ -922,19 +1049,30 @@ async def test_unavailable_until_first_reading(
     hardware = hass.states.get(_entity_id(hass, "ihd_hardware"))
     assert hardware is not None
     assert hardware.state == "GLOW-IHD-01-1v4-SMETS2"
-    cost = hass.states.get(_entity_id(hass, "electricity_cost_today"))
-    assert cost is not None
-    assert cost.state == STATE_UNAVAILABLE
+
+    # The first reading's 0 unit rate isn't used until the next confirms it
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    payload["electricitymeter"]["energy"]["import"]["price"]["unitrate"] = 0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    rate = hass.states.get(_entity_id(hass, "electricity_import_unit_rate"))
+    assert rate is not None
+    assert rate.state == STATE_UNAVAILABLE
 
     _publish(hass, ELECTRICITY_TOPIC, ELECTRICITY_PAYLOAD)
     await hass.async_block_till_done()
     cost = hass.states.get(_entity_id(hass, "electricity_cost_today"))
     assert cost is not None
     assert cost.state == "0.9"
-    # Gas hasn't reported yet
-    gas = hass.states.get(_entity_id(hass, "gas_import"))
-    assert gas is not None
-    assert gas.state == STATE_UNAVAILABLE
+    # Gas hasn't reported yet, so it has no sensors, e.g. in a home without gas
+    assert (
+        er.async_get(hass).async_get_entity_id(
+            "sensor",
+            DOMAIN,
+            f"{DEVICE_ID.lower()}_gas_import",
+        )
+        is None
+    )
 
 
 def _state(hass: HomeAssistant, entity_id: str) -> State:
@@ -948,6 +1086,7 @@ async def test_period_cost(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,  # noqa: ARG001
     config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """The week's and month's cost come from the IHD's kWh for them."""
     await _setup(hass, config_entry)
@@ -977,12 +1116,14 @@ async def test_period_cost(
     assert month.attributes["last_reset"] == "2026-11-01T00:00:00+00:00"
     assert month.attributes["state_class"] == "total"
 
-    # Without a timestamp the days can't be counted
+    # Without a timestamp the reading is taken to be from when it arrived,
+    # Tuesday morning, the second day of the week
+    freezer.move_to("2026-11-10T08:00:00Z")
     del meter["timestamp"]
     _publish(hass, ELECTRICITY_TOPIC, payload)
     await hass.async_block_till_done()
     week = _state(hass, _entity_id(hass, "electricity_cost_this_week"))
-    assert week.state == STATE_UNKNOWN
+    assert week.state == "1.94"
 
 
 async def test_variable_electricity_cost_tracks_rate_changes_and_meter_day(
@@ -1024,13 +1165,10 @@ async def test_variable_electricity_cost_tracks_rate_changes_and_meter_day(
         is not None
     )
     for interval in ("week", "month"):
-        assert (
-            entity_registry.async_get_entity_id(
-                "sensor",
-                DOMAIN,
-                f"{DEVICE_ID.lower()}_electricity_cost_this_{interval}",
-            )
-            is None
+        assert entity_registry.async_get_entity_id(
+            "sensor",
+            DOMAIN,
+            f"{DEVICE_ID.lower()}_electricity_cost_this_{interval}",
         )
 
     meter["timestamp"] = "2026-11-14T11:00:00Z"
@@ -1181,20 +1319,22 @@ async def test_variable_electricity_cost_unreadable_payload(
     )
 
 
-async def test_variable_electricity_cost_needs_reading_time(
+async def test_variable_electricity_cost_without_reading_time(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,  # noqa: ARG001
     config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Without the reading's time, the day can't be known, so no cost."""
+    """A reading without a time is taken to be from when it arrived."""
+    freezer.move_to("2026-11-14T10:00:00Z")
     await _setup(hass, _variable_entry(config_entry))
     payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
     del payload["electricitymeter"]["timestamp"]
     _publish(hass, ELECTRICITY_TOPIC, payload)
     await hass.async_block_till_done()
-    assert _state(hass, _entity_id(hass, "electricity_cost_today")).state == (
-        STATE_UNAVAILABLE
-    )
+    cost = _state(hass, _entity_id(hass, "electricity_cost_today"))
+    assert cost.state == "0.9"
+    assert cost.attributes["last_reset"] == "2026-11-14T00:00:00+00:00"
 
 
 async def test_variable_electricity_cost_ignores_older_reading(
@@ -1332,51 +1472,128 @@ async def test_variable_electricity_cost_unit_rate_sensor(
     assert caplog.text.count("Can't read the unit rate from sensor.current_rate") == 1
 
 
-async def test_variable_tariff_removes_period_electricity_costs(
+async def test_variable_tariff_keeps_period_electricity_costs(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,  # noqa: ARG001
     config_entry: MockConfigEntry,
 ) -> None:
-    """Changing to a variable tariff removes the week and month costs."""
-    await _setup(hass, config_entry)
-    _publish(hass, ELECTRICITY_TOPIC, ELECTRICITY_PAYLOAD)
-    await hass.async_block_till_done()
-    entity_registry = er.async_get(hass)
-    period_costs = [
-        f"{DEVICE_ID.lower()}_electricity_cost_this_{interval}"
-        for interval in ("week", "month")
-    ]
-    for unique_id in period_costs:
-        assert entity_registry.async_get_entity_id("sensor", DOMAIN, unique_id)
-
-    result = await hass.config_entries.options.async_init(config_entry.entry_id)
-    await hass.config_entries.options.async_configure(
-        result["flow_id"],
+    """On a variable tariff the week's and month's costs are added up too."""
+    await _setup(hass, _variable_entry(config_entry))
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    meter = payload["electricitymeter"]
+    energy_import = meter["energy"]["import"]
+    # Saturday 14 November 2026, the sixth day of the week
+    meter["timestamp"] = "2026-11-14T10:00:00Z"
+    energy_import.update(
         {
-            "time_zone_electricity": "Europe/London",
-            "time_zone_gas": "UTC",
-            CONF_ELECTRICITY_TARIFF_TYPE: ELECTRICITY_TARIFF_TYPE_VARIABLE,
+            "day": 10.0,
+            "week": 50.0,
+            "month": 100.0,
+            "price": {"unitrate": 0.1, "standingcharge": 0.5},
         },
     )
+    _publish(hass, ELECTRICITY_TOPIC, payload)
     await hass.async_block_till_done()
-    for unique_id in period_costs:
-        assert entity_registry.async_get_entity_id("sensor", DOMAIN, unique_id) is None
-    # A repair issue lists the removed sensors
-    issue = ir.async_get(hass).async_get_issue(
-        DOMAIN,
-        f"period_costs_removed_{config_entry.entry_id}",
+    week = _state(hass, _entity_id(hass, "electricity_cost_this_week"))
+    month = _state(hass, _entity_id(hass, "electricity_cost_this_month"))
+    # 6 standing charges and 50 kWh at the current rate
+    assert week.state == "8.0"
+    assert week.attributes["last_reset"] == "2026-11-09T00:00:00+00:00"
+    # 14 standing charges and 100 kWh
+    assert month.state == "17.0"
+    assert month.attributes["last_reset"] == "2026-11-01T00:00:00+00:00"
+
+    # The rate changes, the 2 kWh since are priced at the rate before
+    meter["timestamp"] = "2026-11-14T11:00:00Z"
+    energy_import.update(
+        {
+            "day": 12.0,
+            "week": 52.0,
+            "month": 102.0,
+            "price": {"unitrate": 0.3, "standingcharge": 0.5},
+        },
     )
-    assert issue is not None
-    assert issue.is_fixable
-    assert issue.translation_placeholders is not None
-    assert "electricity_cost_this_week" in issue.translation_placeholders["entities"]
-    # The other sensors are kept
-    assert _entity_id(hass, "electricity_cost_today")
-    assert entity_registry.async_get_entity_id(
-        "sensor",
-        DOMAIN,
-        f"{DEVICE_ID.lower()}_gas_cost_this_week",
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, _entity_id(hass, "electricity_cost_this_week")).state == ("8.2")
+    meter["timestamp"] = "2026-11-14T12:00:00Z"
+    energy_import.update({"day": 13.0, "week": 53.0, "month": 103.0})
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, _entity_id(hass, "electricity_cost_this_week")).state == ("8.5")
+    assert _state(hass, _entity_id(hass, "electricity_cost_this_month")).state == (
+        "17.5"
     )
+
+
+async def test_variable_cost_shares_usage_between_unit_rate_changes(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Changes in the unit rate sensor between readings are priced by time."""
+    variable_entry = _variable_entry(config_entry)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=variable_entry.title,
+        unique_id=variable_entry.unique_id,
+        data=variable_entry.data,
+        options={CONF_ELECTRICITY_UNIT_RATE_ENTITY: "sensor.current_rate"},
+        minor_version=variable_entry.minor_version,
+    )
+    freezer.move_to("2026-11-14T10:00:00Z")
+    hass.states.async_set(
+        "sensor.current_rate",
+        "0.2",
+        {"unit_of_measurement": "GBP/kWh"},
+    )
+    await _setup(hass, entry)
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    meter = payload["electricitymeter"]
+    energy_import = meter["energy"]["import"]
+    energy_import["price"] = {"unitrate": 0.1, "standingcharge": 0.5}
+    meter["timestamp"] = "2026-11-14T10:00:00Z"
+    energy_import["day"] = 10.0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, _entity_id(hass, "electricity_cost_today")).state == "2.5"
+
+    # Half an hour in, the rate goes up to 0.4
+    freezer.move_to("2026-11-14T10:30:00Z")
+    hass.states.async_set(
+        "sensor.current_rate",
+        "40",
+        {"unit_of_measurement": "p/kWh"},
+    )
+    await hass.async_block_till_done()
+    freezer.move_to("2026-11-14T11:00:00Z")
+    meter["timestamp"] = "2026-11-14T11:00:00Z"
+    energy_import["day"] = 12.0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    # 1 kWh at 0.2 and 1 kWh at 0.4
+    assert _state(hass, _entity_id(hass, "electricity_cost_today")).state == "3.1"
+
+
+async def test_period_costs_issue_removed(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """The issue earlier versions raised for removed cost sensors goes away."""
+    entry = _variable_entry(config_entry)
+    issue_id = f"period_costs_removed_{entry.entry_id}"
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="period_costs_removed",
+    )
+    await _setup(hass, entry)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
 
 def _gas_payload(timestamp: str, volume: float, units: str = "kWh") -> dict[str, Any]:
@@ -1511,20 +1728,80 @@ async def test_gas_period_volumes_restored(
     }
 
 
-async def test_fixed_tariff_clears_period_costs_issue(
+async def test_unit_rate_in_use_only_on_variable_tariff(
     hass: HomeAssistant,
     mqtt_mock: MqttMockHAClient,  # noqa: ARG001
     config_entry: MockConfigEntry,
 ) -> None:
-    """Changing back to a fixed tariff removes the repair issue."""
-    issue_id = f"period_costs_removed_{config_entry.entry_id}"
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        issue_id,
-        is_fixable=True,
-        severity=ir.IssueSeverity.WARNING,
-        translation_key="period_costs_removed",
-    )
+    """A fixed tariff has no unit rate in use sensor."""
     await _setup(hass, config_entry)
-    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+    await _publish_all(hass)
+    assert not er.async_get(hass).async_get_entity_id(
+        "sensor",
+        DOMAIN,
+        f"{DEVICE_ID.lower()}_electricity_unit_rate_in_use",
+    )
+
+
+async def test_unit_rate_in_use_from_ihd(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """Without a unit rate sensor the IHD's rate is in use."""
+    await _setup(hass, _variable_entry(config_entry))
+    await _publish_all(hass)
+    state = _state(hass, _entity_id(hass, "electricity_unit_rate_in_use"))
+    assert state.state == "0.04998"
+    assert state.attributes["source"] == "ihd"
+    assert state.attributes["unit_of_measurement"] == "GBP/kWh"
+
+    # A 0 is only taken once the next reading confirms it
+    payload: dict[str, Any] = json.loads(json.dumps(ELECTRICITY_PAYLOAD))
+    payload["electricitymeter"]["energy"]["import"]["price"]["unitrate"] = 0
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, state.entity_id).state == "0.04998"
+    _publish(hass, ELECTRICITY_TOPIC, payload)
+    await hass.async_block_till_done()
+    assert _state(hass, state.entity_id).state == "0"
+
+
+async def test_unit_rate_in_use_from_sensor(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """The unit rate sensor's rate is in use while it can be read."""
+    variable_entry = _variable_entry(config_entry)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=variable_entry.title,
+        unique_id=variable_entry.unique_id,
+        data=variable_entry.data,
+        options={CONF_ELECTRICITY_UNIT_RATE_ENTITY: "sensor.current_rate"},
+        minor_version=variable_entry.minor_version,
+    )
+    hass.states.async_set(
+        "sensor.current_rate",
+        "0.25",
+        {"unit_of_measurement": "GBP/kWh"},
+    )
+    await _setup(hass, entry)
+    await _publish_all(hass)
+    entity_id = _entity_id(hass, "electricity_unit_rate_in_use")
+    state = _state(hass, entity_id)
+    assert state.state == "0.25"
+    assert state.attributes["source"] == "sensor.current_rate"
+
+    # It follows the sensor's changes straight away
+    hass.states.async_set("sensor.current_rate", "30", {"unit_of_measurement": "p/kWh"})
+    await hass.async_block_till_done()
+    assert _state(hass, entity_id).state == "0.3"
+
+    # The IHD's rate is in use while the sensor can't be read
+    hass.states.async_set("sensor.current_rate", "unavailable")
+    await hass.async_block_till_done()
+    state = _state(hass, entity_id)
+    assert state.state == "0.04998"
+    assert state.attributes["source"] == "ihd"

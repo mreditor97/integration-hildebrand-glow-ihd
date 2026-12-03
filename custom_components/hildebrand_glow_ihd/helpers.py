@@ -6,10 +6,11 @@ calculate values from its meter readings.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from math import isfinite
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 from homeassistant.const import MAX_LENGTH_STATE_STATE
 from homeassistant.util.json import json_loads_object
@@ -23,6 +24,9 @@ from .const import (
     TopicKind,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 
 def entry_title(device_id: str | None) -> str:
     """Return the config entry title for a configured device ID."""
@@ -35,6 +39,11 @@ def entry_title(device_id: str | None) -> str:
 def no_messages_issue_id(entry_id: str) -> str:
     """Return the ID of the repair issue raised when an entry hears nothing."""
     return f"no_messages_{entry_id}"
+
+
+def device_silent_issue_id(entry_id: str, device_id: str) -> str:
+    """Return the ID of the repair issue raised when a device goes silent."""
+    return f"device_silent_{entry_id}_{device_id.upper()}"
 
 
 def period_costs_removed_issue_id(entry_id: str) -> str:
@@ -61,9 +70,28 @@ def normalize_device_id(device_id: str | None) -> str:
 
 
 def normalize_topic_prefix(topic_prefix: str | None) -> str:
-    """Return a topic prefix with wildcards, spaces and slashes removed."""
-    normalized = (topic_prefix or "").strip().replace("#", "").replace(" ", "")
-    return normalized.strip("/") or DEFAULT_TOPIC_PREFIX
+    """Return a topic prefix with wildcards, spaces and outer slashes removed."""
+    normalized = (
+        (topic_prefix or "").strip().replace("#", "").replace("+", "").replace(" ", "")
+    )
+    # Removing a wildcard level, e.g. "glow/+/home", leaves an empty level
+    levels = [level for level in normalized.split("/") if level]
+    return "/".join(levels) or DEFAULT_TOPIC_PREFIX
+
+
+# A Glow device's ID is its MAC address, 12 hexadecimal digits
+DEVICE_ID_PATTERN: Final = re.compile(r"[0-9A-Fa-f]{12}")
+
+
+def is_valid_device_id(device_id: str) -> bool:
+    """Return whether a normalised device ID is + or a Glow device's ID.
+
+    Anything else, such as an MQTT wildcard or a slash, would make a topic
+    filter that is invalid or never matches.
+    """
+    return device_id == DEFAULT_DEVICE_ID or bool(
+        DEVICE_ID_PATTERN.fullmatch(device_id),
+    )
 
 
 def settings_overlap(
@@ -77,14 +105,16 @@ def settings_overlap(
     The settings are expected to be normalised. Two entries for the same
     device would create sensors with the same unique IDs, and Home Assistant
     would refuse the second set. The sensors' unique IDs don't include the
-    topic prefix, so the same device ID clashes under any prefix.
+    topic prefix, so the same device ID clashes under any prefix. Two entries
+    that read every device only clash under the same prefix, as a device
+    publishes under one prefix.
     """
-    if device_id == other_device_id:
-        return True
-    return topic_prefix == other_topic_prefix and DEFAULT_DEVICE_ID in (
+    if topic_prefix == other_topic_prefix and DEFAULT_DEVICE_ID in (
         device_id,
         other_device_id,
-    )
+    ):
+        return True
+    return device_id == other_device_id != DEFAULT_DEVICE_ID
 
 
 def subscription_topic(topic_prefix: str, device_id: str) -> str:
@@ -92,23 +122,37 @@ def subscription_topic(topic_prefix: str, device_id: str) -> str:
     return f"{topic_prefix}/{device_id}/#"
 
 
-def parse_topic(topic_prefix: str, topic: str) -> GlowTopic | None:
+def parse_topic(
+    topic_prefix: str,
+    topic: str,
+) -> GlowTopic | None:
     """Return the device and kind of message a topic is for.
 
-    Returns None for a topic that isn't under the prefix or isn't one of the
-    kinds in ``TopicKind``.
+    Returns None for a topic that isn't under the prefix, isn't one of the
+    topics in ``TopicKind``, or whose device ID isn't a MAC address. Anyone
+    who can publish under the prefix could otherwise add devices. Every Glow
+    device's ID is its MAC address.
     """
     prefix = f"{topic_prefix}/"
     if not topic.startswith(prefix):
         return None
     device_id, _, rest = topic.removeprefix(prefix).partition("/")
-    if not device_id or not rest:
+    if not device_id or "+" in device_id or "#" in device_id:
         return None
-    try:
-        kind = TopicKind(rest.rpartition("/")[2])
-    except ValueError:
+    if not DEVICE_ID_PATTERN.fullmatch(device_id):
+        return None
+    kind = _KIND_BY_TOPIC_END.get(rest)
+    if kind is None:
         return None
     return GlowTopic(device_id=device_id, kind=kind)
+
+
+# The part of each kind of topic after the device ID
+_KIND_BY_TOPIC_END: Final = {
+    TopicKind.STATE.value: TopicKind.STATE,
+    f"SENSOR/{TopicKind.ELECTRICITY_METER}": TopicKind.ELECTRICITY_METER,
+    f"SENSOR/{TopicKind.GAS_METER}": TopicKind.GAS_METER,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,21 +278,19 @@ def calculate_period_cost(
     current ones.
 
     The IHD publishes ``null`` for the unit rate and/or standing charge when
-    the supplier has not sent tariff data to the meter. Rather than raising a
-    TypeError on every message, treat a missing component as zero and only
-    report unknown (None) when there is no price information at all.
+    the supplier has not sent tariff data to the meter. Without the unit rate
+    or the period's kWh the cost is unknown (None), rather than a figure that
+    looks right but leaves out the usage. A missing standing charge counts as
+    0, as some tariffs have none.
     """
     energy_import = meter_data["energy"]["import"]
     price = energy_import.get("price") or {}
     unit_rate = price.get("unitrate")
-    standing_charge = price.get("standingcharge")
-    if unit_rate is None and standing_charge is None:
+    kwh = energy_import.get(field)
+    if unit_rate is None or kwh is None:
         return None
-    return round(
-        (standing_charge or 0) * days
-        + (energy_import.get(field) or 0) * (unit_rate or 0),
-        2,
-    )
+    cost: float = (price.get("standingcharge") or 0) * days + kwh * unit_rate
+    return round(cost, 2)
 
 
 def days_into_interval(
@@ -401,25 +443,27 @@ class PeriodVolume:
         return restored
 
 
-def electricity_day_reading(
+def electricity_period_reading(
     payload: dict[str, Any],
+    field: str,
 ) -> tuple[float, float | None, float | None]:
-    """Return the day's import kWh, unit rate and standing charge.
+    """Return a period's import kWh, and the unit rate and standing charge.
 
-    Raises KeyError, TypeError or ValueError when the day's kWh is missing or
-    any of them isn't a number. The rates are None when the IHD sends null.
+    The field is the period's kWh field: day, week or month. Raises KeyError,
+    TypeError or ValueError when the period's kWh is missing or any of them
+    isn't a number. The rates are None when the IHD sends null.
     """
     energy_import = payload["electricitymeter"]["energy"]["import"]
     price = energy_import.get("price") or {}
     if not isinstance(price, dict):
         msg = f"{price!r} is not a price"
         raise TypeError(msg)
-    day_kwh = _optional_float(energy_import.get("day"))
-    if day_kwh is None:
-        msg = "The day's kWh is missing"
+    kwh = _optional_float(energy_import.get(field))
+    if kwh is None:
+        msg = f"The {field}'s kWh is missing"
         raise ValueError(msg)
     return (
-        day_kwh,
+        kwh,
         _optional_float(price.get("unitrate")),
         _optional_float(price.get("standingcharge")),
     )
@@ -433,6 +477,11 @@ UNIT_RATE_UNITS: dict[str, float] = {
     "p/kwh": 0.01,
     "pence/kwh": 0.01,
 }
+
+
+def is_unit_rate_unit(unit: str | None) -> bool:
+    """Return whether a sensor's unit is one a unit rate can be read in."""
+    return (unit or "").replace(" ", "").lower() in UNIT_RATE_UNITS
 
 
 def unit_rate_from_state(state: str, unit: str | None) -> float:
@@ -452,72 +501,220 @@ def unit_rate_from_state(state: str, unit: str | None) -> float:
     return rate * factor
 
 
-# How long either side of midnight the meter's day kWh can still be the day
-# before's
+# How long either side of the start of a period the meter's running total
+# can still be the previous period's
 METER_RESET_GRACE = timedelta(minutes=30)
 
 
+@dataclass(frozen=True, slots=True)
+class PeriodReading:
+    """Which of a meter's periods a reading of its running total is for."""
+
+    # When the reading was taken, or the latest reading's time if the IHD's
+    # clock was put back
+    reading_time: datetime
+    # The start of the period the reading is for, in UTC
+    period_start: datetime
+    # Whether the reading starts a new period
+    new_period: bool
+
+
+def resolve_period(  # noqa: PLR0913
+    *,
+    reading_time: datetime,
+    period_start: datetime,
+    kwh: float,
+    last_reset: datetime | None,
+    previous_kwh: float | None,
+    last_time: datetime | None,
+) -> PeriodReading | None:
+    """Return which period a reading of a meter's running total is for.
+
+    period_start is the start of the period the reading's time is in, the
+    rest describe the latest reading used. Returns None for a reading that
+    shouldn't be used:
+
+    - One older than the latest reading whose total is lower, which arrived
+      late. If its total isn't lower the IHD's clock was put back, and it is
+      used as if taken at the latest reading's time.
+    - A drop to 0 within a period, which is what the IHD sends when it can't
+      read the meter.
+
+    The meter resets its total a little after the period starts, so until
+    the total goes down, readings up to half an hour after the start are for
+    the period before. A total that goes down, other than to 0, within a
+    period means the meter reset it at another time, e.g. midnight UTC for a
+    meter set to another time zone. A new period starts at that reading.
+    """
+    if last_time is not None and reading_time < last_time:
+        if previous_kwh is None or kwh < previous_kwh:
+            return None
+        reading_time = last_time
+    if last_reset is None or previous_kwh is None or last_time is None:
+        return PeriodReading(reading_time, period_start, new_period=True)
+    if period_start < last_reset or (
+        period_start > last_reset
+        and kwh >= previous_kwh
+        and last_time >= period_start - METER_RESET_GRACE
+        and reading_time < period_start + METER_RESET_GRACE
+    ):
+        period_start = last_reset
+    if period_start == last_reset and kwh < previous_kwh:
+        if kwh == 0:
+            return None
+        period_start = reading_time
+    return PeriodReading(
+        reading_time,
+        period_start,
+        new_period=period_start != last_reset,
+    )
+
+
 @dataclass(slots=True)
-class VariableDayCost:
-    """Works out today's electricity cost when the unit rate can change.
+class MeterPeriod:
+    """Follows which period a meter's running total for a period is for.
 
-    The IHD reports the day's kWh and the current unit rate. Each increase in
-    the day's kWh is priced at the rate from the reading before it, as that
-    rate applied while the energy was used. The cost so far and the latest
-    reading are stored across restarts.
-
-    A new day starts when the day's kWh goes down, as it does when the meter
-    resets its daily total. If it hasn't gone down by half an hour after the
-    meter's midnight, e.g. because Home Assistant was off across it, the day
-    starts then. The kWh already used when a day starts that way, or after
-    setup, is priced at the current rate.
+    See resolve_period. Nothing is stored across restarts, the first reading
+    after one is used as it is.
     """
 
-    # When the current day started, in UTC
+    # When the current period started, in UTC
     last_reset: datetime | None = None
-    # The cost of the day's kWh so far, without the standing charge
-    energy_cost: float = 0.0
-    # The latest reading's day kWh and the unit rate it reported
+    # The latest reading's total and when it was taken
     previous_kwh: float | None = None
-    previous_rate: float | None = None
-    # The latest standing charge reported
-    standing_charge: float | None = None
-    # When the latest reading was taken
-    last_message_time: datetime | None = None
-    # Whether the latest reading's unit rate was 0
-    zero_rate_seen: bool = False
+    last_time: datetime | None = None
 
-    def has_price(self, unit_rate: float | None, standing_charge: float | None) -> bool:
-        """Return whether a reading with these rates can be priced."""
-        return any(
-            value is not None
-            for value in (
-                unit_rate,
-                standing_charge,
-                self.previous_rate,
-                self.standing_charge,
-            )
-        )
-
-    def _meter_not_reset_yet(
+    def update(
         self,
         reading_time: datetime,
         period_start: datetime,
-        day_kwh: float,
-    ) -> bool:
-        """Return whether the meter's day kWh is still the day before's.
-
-        The meter resets its day's kWh a little after midnight, so for a
-        short time after it the readings are still the day before's. They
-        are added to that day until the kWh goes down.
-        """
-        return (
-            self.previous_kwh is not None
-            and self.last_message_time is not None
-            and day_kwh >= self.previous_kwh
-            and self.last_message_time >= period_start - METER_RESET_GRACE
-            and reading_time < period_start + METER_RESET_GRACE
+        kwh: float,
+    ) -> PeriodReading | None:
+        """Add a reading and return which period it is for, None to skip it."""
+        reading = resolve_period(
+            reading_time=reading_time,
+            period_start=period_start,
+            kwh=kwh,
+            last_reset=self.last_reset,
+            previous_kwh=self.previous_kwh,
+            last_time=self.last_time,
         )
+        if reading is not None:
+            self.last_reset = reading.period_start
+            self.previous_kwh = kwh
+            self.last_time = reading.reading_time
+        return reading
+
+
+def interval_end(
+    period_start: datetime,
+    meter_time_zone: tzinfo,
+    meter_interval: MeterInterval,
+) -> datetime:
+    """Return the start of the interval after the one a time is in, in UTC."""
+    meter_start = determine_last_reset(
+        period_start,
+        meter_time_zone,
+        meter_interval,
+    ).astimezone(meter_time_zone)
+    match meter_interval:
+        case MeterInterval.DAY:
+            next_date = meter_start.date() + timedelta(days=1)
+        case MeterInterval.WEEK:
+            next_date = meter_start.date() + timedelta(days=7)
+        case MeterInterval.MONTH:
+            # Day 28 plus 4 days is always in the next month
+            next_month = meter_start.date().replace(day=28) + timedelta(days=4)
+            next_date = next_month.replace(day=1)
+        case MeterInterval.YEAR:
+            next_date = meter_start.date().replace(year=meter_start.year + 1)
+    return datetime.combine(next_date, time.min, meter_time_zone).astimezone(UTC)
+
+
+def period_reading_time(
+    reading: PeriodReading,
+    meter_time_zone: tzinfo,
+    meter_interval: MeterInterval,
+) -> datetime:
+    """Return the time a reading counts as taken at in the period it is for.
+
+    A reading just after the period ended that is still for it, as the
+    meter hasn't reset yet, counts as taken at the period's end.
+    """
+    end = interval_end(reading.period_start, meter_time_zone, meter_interval)
+    if reading.reading_time < end:
+        return reading.reading_time
+    return end - timedelta(microseconds=1)
+
+
+@dataclass(slots=True)
+class ZeroFilter:
+    """Tells a real 0 from the 0 the IHD sends when it can't read the meter.
+
+    A tariff's price can really be 0, so a 0 is used once a second reading
+    in a row has it.
+    """
+
+    zero_seen: bool = False
+
+    def accept(self, value: Any, *, trusted: bool = False) -> bool:
+        """Return whether a value should be used.
+
+        A trusted value, e.g. from a unit rate sensor, is used straight away.
+        """
+        if value != 0 or trusted:
+            self.zero_seen = False
+            return True
+        if self.zero_seen:
+            return True
+        self.zero_seen = True
+        return False
+
+
+@dataclass(slots=True)
+class VariablePeriodCost:
+    """Works out a day's, week's or month's electricity cost as the rate changes.
+
+    The IHD reports the period's kWh and the current unit rate. Each increase
+    in the period's kWh is priced at the rate from the reading before it, as
+    that rate applied while the energy was used. When the unit rate comes
+    from a sensor, its changes between two readings are known, and the
+    increase is shared between the rates by time, as if the energy was used
+    at a steady rate. Each day of the period adds that day's standing charge.
+    The cost so far and the latest reading are stored across restarts.
+
+    Which period a reading is for is worked out by resolve_period. The kWh
+    already used when a period is first seen, after setup or a restart
+    across its start, is priced at the current rate, and the period's
+    earlier days at the current standing charge.
+    """
+
+    # When the current period started, in UTC
+    last_reset: datetime | None = None
+    # The cost of the period's kWh so far, without the standing charges
+    energy_cost: float = 0.0
+    # The latest reading's period kWh and the unit rate it reported
+    previous_kwh: float | None = None
+    previous_rate: float | None = None
+    # The latest standing charge reported, which is the current day's
+    standing_charge: float | None = None
+    # When the latest reading was taken
+    last_message_time: datetime | None = None
+    # Whether the latest reading's unit rate, or standing charge, was 0
+    zero_rate_seen: bool = False
+    zero_standing_charge_seen: bool = False
+    # The standing charges of the period's days before the current one
+    standing_charges: float = 0.0
+    # The meter's date the current day's standing charge is for
+    charge_day: date | None = None
+
+    def has_price(self, unit_rate: float | None) -> bool:
+        """Return whether a reading with this unit rate can be priced.
+
+        A standing charge alone isn't enough, the cost would leave out the
+        usage.
+        """
+        return unit_rate is not None or self.previous_rate is not None
 
     def _unit_rate(
         self,
@@ -525,85 +722,123 @@ class VariableDayCost:
         *,
         trust_zero_rate: bool,
     ) -> float | None:
-        """Return a reading's unit rate, or None if it shouldn't be used.
+        """Return a reading's unit rate, or None if it shouldn't be used."""
+        zero_filter = ZeroFilter(self.zero_rate_seen)
+        accepted = zero_filter.accept(unit_rate, trusted=trust_zero_rate)
+        self.zero_rate_seen = zero_filter.zero_seen
+        return unit_rate if accepted else None
 
-        The IHD sends 0 when it can't read the meter, but a tariff's rate
-        can really be 0. A 0 is used once a second reading in a row has it,
-        or straight away when it is trusted, e.g. from a unit rate sensor.
+    def _standing_charge(self, standing_charge: float | None) -> float | None:
+        """Return a reading's standing charge, or None if it shouldn't be used."""
+        zero_filter = ZeroFilter(self.zero_standing_charge_seen)
+        accepted = zero_filter.accept(standing_charge)
+        self.zero_standing_charge_seen = zero_filter.zero_seen
+        return standing_charge if accepted else None
+
+    def _increase_cost(
+        self,
+        kwh: float,
+        end: datetime,
+        rate_changes: Sequence[tuple[datetime, float]],
+    ) -> float:
+        """Return the cost of the kWh used since the latest reading.
+
+        The kWh are shared by time between the rate from the latest reading
+        and the rates it changed to before this one.
         """
-        if unit_rate != 0 or trust_zero_rate:
-            self.zero_rate_seen = False
-            return unit_rate
-        if self.zero_rate_seen:
-            return unit_rate
-        self.zero_rate_seen = True
-        return None
+        rate = self.previous_rate or 0.0
+        start = self.last_message_time
+        if start is None or end <= start:
+            return kwh * rate
+        changes = sorted(
+            (change_time, change_rate)
+            for change_time, change_rate in rate_changes
+            if start < change_time < end
+        )
+        total = (end - start).total_seconds()
+        cost = 0.0
+        for change_time, change_rate in changes:
+            cost += kwh * (change_time - start).total_seconds() / total * rate
+            start, rate = change_time, change_rate
+        return cost + kwh * (end - start).total_seconds() / total * rate
 
     def update(  # noqa: PLR0913
         self,
         reading_time: datetime,
         period_start: datetime,
-        day_kwh: float,
+        kwh: float,
         unit_rate: float | None,
         standing_charge: float | None,
         *,
+        meter_time_zone: tzinfo,
+        meter_interval: MeterInterval,
         trust_zero_rate: bool = False,
+        rate_changes: Sequence[tuple[datetime, float]] = (),
     ) -> float | None:
-        """Add a reading and return the day's cost so far.
+        """Add a reading and return the period's cost so far.
 
-        The day the cost is for is then last_reset. Returns None for a
-        reading that is ignored.
-
-        A reading older than the latest one is ignored if its kWh is lower,
-        so a message that arrives late doesn't start a new day. If its kWh
-        isn't lower, the IHD's clock was put back, and it is used.
-
-        A 0 for the day's kWh after the day has started is what the IHD
-        sends when it can't read the meter, so it isn't used.
+        period_start is the start of the meter_interval the reading's time
+        is in, in the meter's time zone. rate_changes are the unit rate
+        sensor's changes since the latest reading. The period the cost is
+        for is then last_reset. Returns None for a reading that is ignored.
         """
-        last_time = self.last_message_time
-        if last_time is not None and reading_time < last_time:
-            if self.previous_kwh is None or day_kwh < self.previous_kwh:
-                return None
-            # The clock was put back, keep counting from the latest reading
-            reading_time = last_time
-        if self.last_reset is not None and (
-            period_start < self.last_reset
-            or self._meter_not_reset_yet(reading_time, period_start, day_kwh)
-        ):
-            period_start = self.last_reset
-        new_day = self.last_reset != period_start
-        if day_kwh == 0 and not new_day and self.previous_kwh:
-            # The IHD sends 0 when it can't read the meter. Only a new day's
-            # 0 is real, a drop to 0 later in the day would lose the cost so
-            # far, so the reading is skipped.
-            return self._cost()
+        reading = resolve_period(
+            reading_time=reading_time,
+            period_start=period_start,
+            kwh=kwh,
+            last_reset=self.last_reset,
+            previous_kwh=self.previous_kwh,
+            last_time=self.last_message_time,
+        )
+        if reading is None:
+            return None
+        counts_at = period_reading_time(reading, meter_time_zone, meter_interval)
+        day = counts_at.astimezone(meter_time_zone).date()
+        days = days_into_interval(counts_at, meter_time_zone, meter_interval)
         unit_rate = self._unit_rate(unit_rate, trust_zero_rate=trust_zero_rate)
+        standing_charge = self._standing_charge(standing_charge)
+        if reading.new_period or self.charge_day is None:
+            charge = (
+                standing_charge if standing_charge is not None else self.standing_charge
+            )
+            self.standing_charges = (charge or 0.0) * (days - 1)
+        elif day > self.charge_day:
+            # The days since the latest reading, at that day's standing charge
+            self.standing_charges += (self.standing_charge or 0.0) * (
+                day - self.charge_day
+            ).days
+        self.charge_day = day
         if standing_charge is not None:
             self.standing_charge = standing_charge
         if (
-            new_day
+            reading.new_period
             or self.previous_kwh is None
             or self.previous_rate is None
-            or day_kwh < self.previous_kwh
         ):
             rate = unit_rate if unit_rate is not None else self.previous_rate
-            self.energy_cost = day_kwh * (rate or 0.0)
+            self.energy_cost = kwh * (rate or 0.0)
             self.previous_rate = rate
         else:
-            self.energy_cost += (day_kwh - self.previous_kwh) * self.previous_rate
+            self.energy_cost += self._increase_cost(
+                kwh - self.previous_kwh,
+                reading.reading_time,
+                rate_changes,
+            )
             if unit_rate is not None:
                 self.previous_rate = unit_rate
         # Until a rate is known the kWh can't be priced, so it is priced from
         # the first reading with one
-        self.previous_kwh = day_kwh if self.previous_rate is not None else None
-        self.last_reset = period_start
-        self.last_message_time = reading_time
+        self.previous_kwh = kwh if self.previous_rate is not None else None
+        self.last_reset = reading.period_start
+        self.last_message_time = reading.reading_time
         return self._cost()
 
     def _cost(self) -> float:
-        """Return the day's cost so far, with the standing charge."""
-        return round(self.energy_cost + (self.standing_charge or 0.0), 2)
+        """Return the period's cost so far, with the standing charges."""
+        return round(
+            self.energy_cost + self.standing_charges + (self.standing_charge or 0.0),
+            2,
+        )
 
     def as_dict(self) -> dict[str, Any]:
         """Return the state to store across restarts."""
@@ -615,13 +850,24 @@ class VariableDayCost:
             "standing_charge": self.standing_charge,
             "last_message_time": _isoformat(self.last_message_time),
             "zero_rate_seen": self.zero_rate_seen,
+            "zero_standing_charge_seen": self.zero_standing_charge_seen,
+            "standing_charges": self.standing_charges,
+            "charge_day": (
+                self.charge_day.isoformat() if self.charge_day is not None else None
+            ),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> VariableDayCost:
-        """Return the state stored before a restart, or a new one if invalid."""
+    def from_dict(cls, data: dict[str, Any]) -> VariablePeriodCost:
+        """Return the state stored before a restart, or a new one if invalid.
+
+        State stored by earlier versions, which only had the day's cost, has
+        no standing_charges or charge_day.
+        """
         try:
             energy_cost = _optional_float(data.get("energy_cost"))
+            standing_charges = _optional_float(data.get("standing_charges"))
+            charge_day = data.get("charge_day")
             return cls(
                 last_reset=_parse_utc(data.get("last_reset")),
                 energy_cost=energy_cost if energy_cost is not None else 0.0,
@@ -630,6 +876,15 @@ class VariableDayCost:
                 standing_charge=_optional_float(data.get("standing_charge")),
                 last_message_time=_parse_utc(data.get("last_message_time")),
                 zero_rate_seen=data.get("zero_rate_seen") is True,
+                zero_standing_charge_seen=(
+                    data.get("zero_standing_charge_seen") is True
+                ),
+                standing_charges=(
+                    standing_charges if standing_charges is not None else 0.0
+                ),
+                charge_day=(
+                    date.fromisoformat(charge_day) if charge_day is not None else None
+                ),
             )
         except (TypeError, ValueError):
             return cls()

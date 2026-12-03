@@ -390,3 +390,109 @@ async def test_options_flow_unit_rate_entity(
         await hass.async_block_till_done()
         assert result["type"] is FlowResultType.CREATE_ENTRY
         assert config_entry.runtime_data.electricity_unit_rate_entity == expected
+
+
+@pytest.mark.parametrize(
+    ("user_input", "errors"),
+    [
+        ({"device_id": "#"}, {"device_id": "invalid_device_id"}),
+        ({"device_id": "AABB/CCDDEEFF"}, {"device_id": "invalid_device_id"}),
+        ({"device_id": "AABBCCDDEE+"}, {"device_id": "invalid_device_id"}),
+        ({"topic_prefix": "glow/+"}, {"topic_prefix": "invalid_topic_prefix"}),
+    ],
+)
+async def test_user_flow_invalid_device_settings(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    user_input: dict[str, str],
+    errors: dict[str, str],
+) -> None:
+    """Device IDs and prefixes that would make a broken topic filter are refused."""
+    result = await _user_flow(
+        hass,
+        {"device_id": "+", "topic_prefix": "glow", **TIME_ZONES, **user_input},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == errors
+
+
+async def test_user_flow_every_device_under_two_prefixes(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+) -> None:
+    """Entries for every device can be added under different prefixes."""
+    _entry("+").add_to_hass(hass)
+    result = await _user_flow(
+        hass,
+        {"device_id": "+", "topic_prefix": "home/glow", **TIME_ZONES},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id == f"{DOMAIN}_home/glow_+"
+    # But not two under the same prefix
+    result = await _user_flow(
+        hass,
+        {"device_id": "+", "topic_prefix": "home/glow", **TIME_ZONES},
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_reconfigure_flow_invalid_device_id(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+) -> None:
+    """Reconfigure refuses a device ID that isn't a MAC address."""
+    entry = _entry(DEVICE_ID)
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {"device_id": "glow/#", "topic_prefix": "glow"},
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"device_id": "invalid_device_id"}
+
+
+@pytest.mark.parametrize(
+    ("tariff_type", "state", "unit", "errors"),
+    [
+        (
+            ELECTRICITY_TARIFF_TYPE_FIXED,
+            "0.25",
+            "GBP/kWh",
+            {CONF_ELECTRICITY_UNIT_RATE_ENTITY: "unit_rate_entity_fixed_tariff"},
+        ),
+        (
+            ELECTRICITY_TARIFF_TYPE_VARIABLE,
+            "1000",
+            "W",
+            {CONF_ELECTRICITY_UNIT_RATE_ENTITY: "unit_rate_entity_unit"},
+        ),
+    ],
+)
+async def test_options_flow_unit_rate_entity_invalid(  # noqa: PLR0913, PLR0917
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+    tariff_type: str,
+    state: str,
+    unit: str,
+    errors: dict[str, str],
+) -> None:
+    """A unit rate sensor must be for a variable tariff, in a rate's unit."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.current_rate", state, {"unit_of_measurement": unit})
+
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            **TIME_ZONES,
+            CONF_ELECTRICITY_TARIFF_TYPE: tariff_type,
+            CONF_ELECTRICITY_UNIT_RATE_ENTITY: "sensor.current_rate",
+        },
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == errors
