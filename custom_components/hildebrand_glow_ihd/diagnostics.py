@@ -14,9 +14,12 @@ if TYPE_CHECKING:
 
     from .models import GlowConfigEntry
 
-# Device IDs are MAC addresses, and the meter point numbers identify the home
+# Device IDs are MAC addresses, and the meter point numbers identify the home.
+# The discovery keys of a discovered entry hold the topic it was found on,
+# which has the device's MAC address.
 TO_REDACT = {
     CONF_DEVICE_ID,
+    "discovery_keys",
     "eui",
     "ethmac",
     "mpan",

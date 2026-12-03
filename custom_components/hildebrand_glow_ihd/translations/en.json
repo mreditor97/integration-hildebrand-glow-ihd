@@ -7,7 +7,9 @@
       "reconfigure_successful": "The settings were changed."
     },
     "error": {
-      "overlaps_existing_entry": "Another entry already reads this device's messages. An entry with device ID + reads every device with its topic prefix, so it can't be added next to an entry for a single device with the same prefix."
+      "overlaps_existing_entry": "Another entry already reads this device's messages. Each device can only be in one entry, and only one entry with device ID + can read each topic prefix. An entry with device ID + reads every device with its prefix, so to add one entry per device instead, delete it or change it with Reconfigure first.",
+      "invalid_device_id": "Enter + to read every device, or a device ID of 12 letters and numbers, e.g. AABBCCDDEEFF from glow/AABBCCDDEEFF/STATE.",
+      "invalid_topic_prefix": "The topic prefix can't contain the MQTT wildcard +."
     },
     "step": {
       "user": {
@@ -25,7 +27,7 @@
           "name": "Used for the device's name and the start of new entity IDs, e.g. Home gives sensor.home_electricity_import.",
           "device_id": "Leave as + to detect every Glow device publishing to your MQTT broker. To read one device only, enter its ID from its topics, e.g. AABBCCDDEEFF in glow/AABBCCDDEEFF/STATE.",
           "topic_prefix": "The first part of the device's MQTT topics. Leave as glow unless you changed it on the device.",
-          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: Electricity: Cost (Today) then adds up each reading's usage at the rate at the time, and the week and month cost sensors aren't made.",
+          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: the electricity cost sensors then add up each reading's usage at the rate at the time.",
           "time_zone_electricity": "The time zone the electricity meter's daily totals reset in.",
           "time_zone_gas": "The time zone the gas meter's daily totals reset in. Some gas meters reset at midnight UTC, if yours does choose UTC."
         }
@@ -41,7 +43,7 @@
         },
         "data_description": {
           "name": "Used for the device's name and the start of new entity IDs, e.g. Home gives sensor.home_electricity_import.",
-          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: Electricity: Cost (Today) then adds up each reading's usage at the rate at the time, and the week and month cost sensors aren't made.",
+          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: the electricity cost sensors then add up each reading's usage at the rate at the time.",
           "time_zone_electricity": "The time zone the electricity meter's daily totals reset in.",
           "time_zone_gas": "The time zone the gas meter's daily totals reset in. Some gas meters reset at midnight UTC, if yours does choose UTC."
         }
@@ -74,12 +76,16 @@
           "time_zone_gas": "Gas meter time zone"
         },
         "data_description": {
-          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: Electricity: Cost (Today) then adds up each reading's usage at the rate at the time, and the week and month cost sensors aren't made.",
-          "electricity_unit_rate_entity": "Variable tariff only, optional. A sensor with your current unit rate in GBP/kWh or p/kWh, e.g. from your supplier's integration, for when the IHD doesn't report rate changes. While it is unavailable the IHD's rate is used.",
+          "electricity_tariff_type": "Choose Fixed if your electricity unit rate stays the same all day. Choose Variable if it changes during the day: the electricity cost sensors then add up each reading's usage at the rate at the time.",
+          "electricity_unit_rate_entity": "Variable tariff only, optional. A sensor with your current unit rate in GBP/kWh or p/kWh, e.g. from your supplier's integration, for when the IHD doesn't report rate changes. Usage between two readings is shared between the rates it changed through. While it is unavailable the IHD's rate is used.",
           "time_zone_electricity": "The time zone the electricity meter's daily totals reset in.",
           "time_zone_gas": "The time zone the gas meter's daily totals reset in. Some gas meters reset at midnight UTC, if yours does choose UTC."
         }
       }
+    },
+    "error": {
+      "unit_rate_entity_fixed_tariff": "A unit rate sensor is only used with a variable tariff. Choose Variable, or clear the sensor.",
+      "unit_rate_entity_unit": "This sensor isn't in a unit a unit rate can be read in. Choose one in GBP/kWh, £/kWh, p/kWh or pence/kWh."
     }
   },
   "selector": {
