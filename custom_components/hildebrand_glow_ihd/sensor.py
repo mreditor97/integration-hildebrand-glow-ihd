@@ -27,7 +27,6 @@ from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
-    async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -524,18 +523,13 @@ async def async_setup_entry(
             qos=1,
         ),
     )
+    # Cancelled when Home Assistant stops, as well as on unload
     entry.async_on_unload(
         async_track_time_interval(
             hass,
             handler.async_check_availability,
             AVAILABILITY_CHECK_INTERVAL,
-        ),
-    )
-    entry.async_on_unload(
-        async_call_later(
-            hass,
-            AVAILABILITY_TIMEOUT,
-            handler.async_raise_issue_if_nothing_heard,
+            cancel_on_shutdown=True,
         ),
     )
 
@@ -607,6 +601,10 @@ class GlowMessageHandler:
         self._bad_payload_topics: set[str] = set()
         # The device IDs of Glow topics ignored as they aren't MAC addresses
         self._ignored_device_ids: set[str] = set()
+        # When the entry was set up, to raise a repair issue if nothing has
+        # been heard from by AVAILABILITY_TIMEOUT later
+        self._set_up_at = dt_util.utcnow()
+        self._nothing_heard_checked = False
         self._unit_rate_reader = (
             UnitRateReader(hass, entity_id)
             if (entity_id := self._settings.electricity_unit_rate_entity)
@@ -811,7 +809,17 @@ class GlowMessageHandler:
 
     @callback
     def async_check_availability(self, now: datetime) -> None:
-        """Mark the sensors of devices that have stopped publishing unavailable."""
+        """Mark the sensors of devices that have stopped publishing unavailable.
+
+        Repair issues are raised for devices silent for hours, and for an
+        entry that hasn't heard from any device since it was set up.
+        """
+        if (
+            not self._nothing_heard_checked
+            and now - self._set_up_at >= AVAILABILITY_TIMEOUT
+        ):
+            self._nothing_heard_checked = True
+            self._async_raise_issue_if_nothing_heard()
         for device_id, device_state in self._settings.devices.items():
             if (
                 device_state.available
@@ -855,7 +863,7 @@ class GlowMessageHandler:
         )
 
     @callback
-    def async_raise_issue_if_nothing_heard(self, _now: datetime) -> None:
+    def _async_raise_issue_if_nothing_heard(self) -> None:
         """Raise a repair issue if no device has published since setup."""
         if self._settings.devices:
             return
