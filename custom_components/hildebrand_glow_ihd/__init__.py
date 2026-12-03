@@ -26,6 +26,7 @@ from .const import (
     PLATFORMS,
 )
 from .helpers import (
+    device_silent_issue_id,
     entry_title,
     no_messages_issue_id,
     normalize_device_id,
@@ -186,6 +187,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: GlowConfigEntry) -> boo
     registered with ``entry.async_on_unload``.
     """
     ir.async_delete_issue(hass, DOMAIN, no_messages_issue_id(entry.entry_id))
+    for device_id in entry.runtime_data.devices:
+        ir.async_delete_issue(
+            hass,
+            DOMAIN,
+            device_silent_issue_id(entry.entry_id, device_id),
+        )
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
@@ -199,7 +206,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: GlowConfigEntry) -> Non
 
 
 async def async_remove_config_entry_device(
-    hass: HomeAssistant,  # noqa: ARG001
+    hass: HomeAssistant,
     config_entry: GlowConfigEntry,
     device_entry: dr.DeviceEntry,
 ) -> bool:
@@ -209,6 +216,16 @@ async def async_remove_config_entry_device(
     is no longer publishing would otherwise be stuck in the device list. If the
     device publishes again it is added again with its next message.
     """
+    for connection_type, mac in device_entry.connections:
+        if connection_type == CONNECTION_NETWORK_MAC:
+            ir.async_delete_issue(
+                hass,
+                DOMAIN,
+                device_silent_issue_id(
+                    config_entry.entry_id,
+                    normalize_device_id(mac),
+                ),
+            )
     runtime_data = getattr(config_entry, "runtime_data", None)
     if runtime_data is None:
         # Not loaded, the device is found again when it is

@@ -102,6 +102,10 @@
     }
   },
   "issues": {
+    "device_silent": {
+      "title": "Glow device {name} has stopped publishing",
+      "description": "{name} ({device_id}) hasn't published any messages to {title} for more than {hours} hours, so its sensors are unavailable.\n\nCheck that the Glow device has power, is connected to Wi-Fi, and can reach your MQTT broker. This issue goes away when the device publishes again. If the device has been replaced, you can delete the old one from its device page."
+    },
     "no_messages": {
       "title": "No messages from a Glow device",
       "description": "{title} hasn't received any messages on {topic} in the {minutes} minutes since it was set up, so it has no sensors.\n\nCheck that the Glow device is publishing to your MQTT broker, and that the entry's device ID and topic prefix match its topics. You can change them with Reconfigure on the integration's page. This issue goes away when a message arrives."

@@ -39,6 +39,7 @@ from .const import (
     AVAILABILITY_TIMEOUT,
     DEFAULT_DEVICE_ID,
     DEFAULT_NAME,
+    DEVICE_SILENT_ISSUE_AFTER,
     DOMAIN,
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
     POWER_ERROR_VALUE,
@@ -57,6 +58,7 @@ from .helpers import (
     calculate_period_cost,
     days_into_interval,
     determine_last_reset,
+    device_silent_issue_id,
     device_versions,
     electricity_period_reading,
     gas_volume,
@@ -757,6 +759,13 @@ class GlowMessageHandler:
         device_state.payloads[message.kind] = message.payload
         if message.kind is TopicKind.STATE:
             self._async_update_device_versions(message)
+        if device_state.silent_issue_raised:
+            device_state.silent_issue_raised = False
+            ir.async_delete_issue(
+                self._hass,
+                DOMAIN,
+                device_silent_issue_id(self._entry.entry_id, device_id),
+            )
         if not device_state.available:
             _LOGGER.info("Glow device %s is publishing again", device_id)
             device_state.available = True
@@ -816,6 +825,34 @@ class GlowMessageHandler:
                 )
                 device_state.available = False
                 self._async_write_device_sensors(device_id)
+            if (
+                not device_state.silent_issue_raised
+                and now - device_state.last_seen > DEVICE_SILENT_ISSUE_AFTER
+            ):
+                self._async_raise_silent_issue(device_id, device_state)
+
+    @callback
+    def _async_raise_silent_issue(
+        self,
+        device_id: str,
+        device_state: GlowDeviceState,
+    ) -> None:
+        """Raise a repair issue for a device that has stopped publishing."""
+        device_state.silent_issue_raised = True
+        ir.async_create_issue(
+            self._hass,
+            DOMAIN,
+            device_silent_issue_id(self._entry.entry_id, device_id),
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="device_silent",
+            translation_placeholders={
+                "name": device_state.name,
+                "device_id": device_id,
+                "title": self._entry.title,
+                "hours": str(int(DEVICE_SILENT_ISSUE_AFTER.total_seconds() // 3600)),
+            },
+        )
 
     @callback
     def async_raise_issue_if_nothing_heard(self, _now: datetime) -> None:

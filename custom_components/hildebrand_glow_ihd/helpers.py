@@ -41,6 +41,11 @@ def no_messages_issue_id(entry_id: str) -> str:
     return f"no_messages_{entry_id}"
 
 
+def device_silent_issue_id(entry_id: str, device_id: str) -> str:
+    """Return the ID of the repair issue raised when a device goes silent."""
+    return f"device_silent_{entry_id}_{device_id.upper()}"
+
+
 def period_costs_removed_issue_id(entry_id: str) -> str:
     """Return the ID of the repair issue raised when cost sensors are removed."""
     return f"period_costs_removed_{entry_id}"

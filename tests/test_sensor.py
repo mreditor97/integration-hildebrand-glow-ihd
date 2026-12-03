@@ -21,9 +21,11 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.hildebrand_glow_ihd.const import (
+    AVAILABILITY_CHECK_INTERVAL,
     AVAILABILITY_TIMEOUT,
     CONF_ELECTRICITY_TARIFF_TYPE,
     CONF_ELECTRICITY_UNIT_RATE_ENTITY,
+    DEVICE_SILENT_ISSUE_AFTER,
     DOMAIN,
     ELECTRICITY_TARIFF_TYPE_FIXED,
     ELECTRICITY_TARIFF_TYPE_VARIABLE,
@@ -716,6 +718,52 @@ async def test_no_repair_issue_when_heard(
         DOMAIN,
         f"no_messages_{config_entry.entry_id}",
     )
+
+
+async def test_repair_issue_when_device_silent(
+    hass: HomeAssistant,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A repair issue is raised for a device silent for hours, until it publishes."""
+    await _setup(hass, config_entry)
+    await _publish_all(hass)
+    issue_id = f"device_silent_{config_entry.entry_id}_{DEVICE_ID}"
+    issue_registry = ir.async_get(hass)
+
+    freezer.tick(DEVICE_SILENT_ISSUE_AFTER - AVAILABILITY_CHECK_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+    freezer.tick(AVAILABILITY_CHECK_INTERVAL * 2)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    issue = issue_registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+    assert issue.translation_key == "device_silent"
+    assert issue.translation_placeholders == {
+        "name": "Home",
+        "device_id": DEVICE_ID,
+        "title": "Hildebrand Glow IHD",
+        "hours": "6",
+    }
+
+    _publish(hass, STATE_TOPIC, STATE_PAYLOAD)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
+
+    # It is raised again if the device goes silent again
+    freezer.tick(DEVICE_SILENT_ISSUE_AFTER + AVAILABILITY_CHECK_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is not None
+
+    # Unloading the entry removes it
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert issue_registry.async_get_issue(DOMAIN, issue_id) is None
 
 
 async def test_disabled_sensors(

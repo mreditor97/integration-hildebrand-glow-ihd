@@ -46,6 +46,9 @@ DEFAULT_TOPIC_PREFIX: Final = "glow"
 AVAILABILITY_TIMEOUT: Final = timedelta(minutes=15)
 # How often to check whether devices have stopped publishing
 AVAILABILITY_CHECK_INTERVAL: Final = timedelta(minutes=1)
+# A repair issue is raised for a device that hasn't published for this long,
+# as it has most likely lost power or its connection to the broker
+DEVICE_SILENT_ISSUE_AFTER: Final = timedelta(hours=6)
 
 # The IHD reports this power value when it can't read the meter
 POWER_ERROR_VALUE: Final = -8388.608

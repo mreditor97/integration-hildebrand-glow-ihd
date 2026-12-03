@@ -1,0 +1,65 @@
+---
+name: Release
+
+# yamllint disable-line rule:truthy
+on:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  set_version:
+    name: 🏷️ Set the manifest version from the release tag
+    runs-on: ubuntu-latest
+    permissions:
+      # Moves the release's tag and pushes the version to master
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      PRERELEASE: ${{ github.event.release.prerelease }}
+    steps:
+      - name: ⤵️ Check out the release's tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: 🤖 Set the commit author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # What Home Assistant and HACS install is the tagged code, so the tag is
+      # moved to a commit with the right version on top of the released one
+      - name: 🏷️ Set the version in the tagged code
+        run: |
+          python3 script/set_manifest_version.py "$TAG"
+          if git diff --quiet; then
+            echo "The tagged manifest.json already has this version"
+            exit 0
+          fi
+          git commit --all --message "Set the version to $TAG"
+          git tag --force "$TAG"
+          git push --force origin "refs/tags/$TAG"
+
+      # Pre-releases leave master alone, so it keeps the last full release's
+      - name: ⤴️ Set the version on master
+        if: env.PRERELEASE != 'true'
+        run: |
+          git fetch origin master
+          git checkout -B master origin/master
+          python3 script/set_manifest_version.py "$TAG"
+          if git diff --quiet; then
+            echo "master's manifest.json already has this version"
+            exit 0
+          fi
+          git commit --all --message "Set the version to $TAG"
+          git push origin master

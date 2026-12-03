@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -259,3 +260,33 @@ async def test_migrate_wildcard_entry_with_custom_prefix(
     await hass.async_block_till_done()
     assert entry.minor_version == 4
     assert entry.unique_id == f"{DOMAIN}_home/glow_+"
+
+
+async def test_removing_device_removes_silent_issue(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    mqtt_mock: MqttMockHAClient,  # noqa: ARG001
+    config_entry: MockConfigEntry,
+) -> None:
+    """Deleting a device removes the repair issue raised as it went silent."""
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    async_fire_mqtt_message(hass, f"glow/{DEVICE_ID}/STATE", json.dumps(STATE_PAYLOAD))
+    await hass.async_block_till_done()
+    issue_id = f"device_silent_{config_entry.entry_id}_{DEVICE_ID}"
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="device_silent",
+    )
+    device = find_device(hass, config_entry.entry_id, DEVICE_ID)
+    assert device is not None
+    assert await async_setup_component(hass, "config", {})
+    client = await hass_ws_client(hass)
+    response = await async_remove_device(client, device.id, config_entry.entry_id)
+    assert response["success"]
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
