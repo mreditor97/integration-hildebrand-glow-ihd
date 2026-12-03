@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -349,13 +350,14 @@ async def test_device_id_not_a_mac_ignored(
     config_entry: MockConfigEntry,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Glow topics whose device ID isn't a MAC address are logged once."""
+    """Topics whose device ID isn't a MAC address aren't a Glow device's."""
+    caplog.set_level(logging.DEBUG, logger="custom_components.hildebrand_glow_ihd")
     await _setup(hass, config_entry)
-    for _ in range(2):
-        _publish(hass, "glow/not-a-mac/STATE", STATE_PAYLOAD)
-        await hass.async_block_till_done()
+    _publish(hass, "glow/not-a-mac/STATE", STATE_PAYLOAD)
+    await hass.async_block_till_done()
     assert not hass.states.async_all("sensor")
-    assert caplog.text.count("its device ID isn't a MAC address") == 1
+    assert "Ignored message on glow/not-a-mac/STATE" in caplog.text
+    assert "WARNING" not in caplog.text
 
 
 async def test_missing_fields(

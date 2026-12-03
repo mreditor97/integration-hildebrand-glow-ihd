@@ -599,8 +599,6 @@ class GlowMessageHandler:
         # The topics whose last payload couldn't be read, so a device that
         # keeps sending bad payloads is logged once rather than every time
         self._bad_payload_topics: set[str] = set()
-        # The device IDs of Glow topics ignored as they aren't MAC addresses
-        self._ignored_device_ids: set[str] = set()
         # When the entry was set up, to raise a repair issue if nothing has
         # been heard from by AVAILABILITY_TIMEOUT later
         self._set_up_at = dt_util.utcnow()
@@ -731,7 +729,8 @@ class GlowMessageHandler:
         topic = mqtt_message.topic
         glow_topic = parse_topic(settings.topic_prefix, topic)
         if glow_topic is None:
-            self._async_log_ignored_topic(topic)
+            # Not a Glow device's topic, as their IDs are MAC addresses
+            _LOGGER.debug("Ignored message on %s, it is not a Glow topic", topic)
             return
         # The subscription only covers this device, but a broker or a
         # retained message from before a Reconfigure could still send others
@@ -772,25 +771,6 @@ class GlowMessageHandler:
             sensors = self._async_add_sensors(device_id, message.kind, device_state)
         for sensor in sensors:
             sensor.async_process_message(message)
-
-    @callback
-    def _async_log_ignored_topic(self, topic: str) -> None:
-        """Log a message on a topic that isn't a Glow device's.
-
-        A Glow topic whose device ID isn't a MAC address is logged as a
-        warning once, in case a device uses another form of ID.
-        """
-        other = parse_topic(self._settings.topic_prefix, topic, require_mac=False)
-        if other is None or other.device_id in self._ignored_device_ids:
-            _LOGGER.debug("Ignored message on %s, it is not a Glow topic", topic)
-            return
-        self._ignored_device_ids.add(other.device_id)
-        _LOGGER.warning(
-            "Ignored messages on %s, its device ID isn't a MAC address of 12"
-            " letters and numbers like a Glow device's. If it is from a Glow"
-            " device, please report it as an issue",
-            topic,
-        )
 
     @callback
     def _async_log_bad_payload(self, topic: str, payload: Any) -> None:

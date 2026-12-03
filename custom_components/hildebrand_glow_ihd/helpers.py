@@ -125,15 +125,13 @@ def subscription_topic(topic_prefix: str, device_id: str) -> str:
 def parse_topic(
     topic_prefix: str,
     topic: str,
-    *,
-    require_mac: bool = True,
 ) -> GlowTopic | None:
     """Return the device and kind of message a topic is for.
 
     Returns None for a topic that isn't under the prefix, isn't one of the
     topics in ``TopicKind``, or whose device ID isn't a MAC address. Anyone
-    who can publish under the prefix could otherwise add devices. With
-    require_mac False, any device ID is accepted.
+    who can publish under the prefix could otherwise add devices. Every Glow
+    device's ID is its MAC address.
     """
     prefix = f"{topic_prefix}/"
     if not topic.startswith(prefix):
@@ -141,7 +139,7 @@ def parse_topic(
     device_id, _, rest = topic.removeprefix(prefix).partition("/")
     if not device_id or "+" in device_id or "#" in device_id:
         return None
-    if require_mac and not DEVICE_ID_PATTERN.fullmatch(device_id):
+    if not DEVICE_ID_PATTERN.fullmatch(device_id):
         return None
     kind = _KIND_BY_TOPIC_END.get(rest)
     if kind is None:
