@@ -35,13 +35,17 @@ jobs:
       - name: ⤵️ Check out code from GitHub
         uses: actions/checkout@v7
       - name: 🚀 Run hassfest validation
-        uses: home-assistant/actions/hassfest@master
+        # Pinned to a commit so a change upstream can't change the check
+        # unseen. home-assistant/actions master on 3 December 2026
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
 
   marketplace:
     name: 🛒 Home Assistant Marketplace
     runs-on: ubuntu-latest
     steps:
       - name: 🚀 Run Home Assistant Marketplace validation
-        uses: hacs/action@main
+        # Pinned to a commit so a change upstream can't change the check
+        # unseen. hacs/action main on 3 December 2026
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
         with:
           category: integration

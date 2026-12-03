@@ -225,6 +225,31 @@ jobs:
       - name: 🚀 Run pytest
         run: uv run pytest
 
+  pytest-oldest:
+    name: Pytest (oldest supported Home Assistant)
+    runs-on: ubuntu-latest
+    steps:
+      - name: ⤵️ Check out code from GitHub
+        uses: actions/checkout@v7
+      - name: 🏗 Set up uv and Python ${{ env.DEFAULT_PYTHON }}
+        # astral-sh/setup-uv v10.3.3
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          python-version: ${{ env.DEFAULT_PYTHON }}
+          enable-cache: true
+          cache-suffix: test-oldest
+      - name: 🚀 Run pytest against Home Assistant 2026.4.0
+        # The code has workarounds for Home Assistant versions older than the
+        # one the Pytest job runs against, so they are tested here.
+        # pytest-homeassistant-custom-component 0.13.321 pins Home Assistant
+        # 2026.4.0, which must match MIN_HA_VERSION in const.py and
+        # "homeassistant" in hacs.json.
+        run: >-
+          uv run --isolated --no-project
+          --with pytest-homeassistant-custom-component==0.13.321
+          --with covdefaults==2.3.0
+          pytest
+
   yamllint:
     name: yamllint
     runs-on: ubuntu-latest
